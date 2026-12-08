@@ -1034,6 +1034,66 @@ def calc_com_traj(path,sysname,output_path,residues_file,chainid_dict={},start=N
     cmtraj[0].save_pdb(output_path+f'/{sysname:s}_com_top.pdb')
     cmtraj.save_dcd(output_path+f'/{sysname:s}_com_traj.dcd')
 
+def circ_mean_z(z,m,lz):
+    """ Mass-weighted mean z on the periodic axis. """
+    th = 2*np.pi*z/lz
+    c = np.average(np.cos(th),weights=m)
+    s = np.average(np.sin(th),weights=m)
+    return (np.arctan2(s,c) % (2*np.pi)) * lz/(2*np.pi)
+
+def calc_cv_traj(path,sysname,output_path,residues_file,pep_chains=(0,0),
+        charge_termini='C',start=None,end=None,step=1,input_pdb='top.pdb'):
+    """
+    Calculate the CV of the PMF bias, per frame: the z-distance between the
+    mass-weighted centroids of the peptide and of all other particles (lipids),
+    wrapped to [-Lz/2, Lz/2). Same definition as the CustomCentroidBondForce
+    in interactions.init_pmf_force (dz = z1 - z2), output in nm.
+
+    Parameters:
+    -----------
+    pep_chains : tuple
+        First and last chain index of the biased molecules (peptides come
+        first in the topology). Default: (0, 0).
+    charge_termini : str
+        'N', 'C', 'both' or 'None', as used in the simulation (adds the
+        terminal mass patches, +2 at N and +16 at C).
+    start, end, step : frame selection of {sysname}.dcd. Use `start` to
+        drop equilibration.
+
+    Output: {output_path}/{sysname}_cv.npy
+    """
+
+    residues = pd.read_csv(residues_file, index_col='three')
+    u = mda.Universe(f'{path:s}/{input_pdb:s}',f'{path:s}/{sysname:s}.dcd')
+
+    sg_pep = u.segments[pep_chains[0]:pep_chains[1]+1]
+    ag_pep = sg_pep.atoms
+    ag_lip = u.atoms - ag_pep # everything else
+
+    masses = residues.loc[u.atoms.resnames,'MW'].values.astype(float)
+    for seg in sg_pep: # terminal patches, only on the biased molecules
+        idx = seg.atoms.indices
+        if charge_termini in ['N','both']:
+            masses[idx[0]] += 2.
+        if charge_termini in ['C','both']:
+            masses[idx[-1]] += 16.
+    m_pep = masses[ag_pep.indices]
+    m_lip = masses[ag_lip.indices]
+
+    dz = []
+    for ts in tqdm(u.trajectory[start:end:step]):
+        lz = ts.dimensions[2]
+        z_pep = circ_mean_z(ag_pep.positions[:,2],m_pep,lz)
+        z_lip = circ_mean_z(ag_lip.positions[:,2],m_lip,lz)
+        d = z_pep - z_lip
+        d -= lz*np.floor(d/lz + 0.5) # wrap
+        dz.append(d/10.) # A to nm
+    dz = np.array(dz)
+
+    os.system(f'mkdir -p {output_path}')
+    np.save(f'{output_path}/{sysname:s}_cv.npy',dz)
+    return dz
+
 def calc_contact_map(path,sysname,output_path,chainid_dict={},is_slab=False,input_pdb='top.pdb'):
     """
     Calculate the contact map between two sets of chain IDs specified in the given dictionary.
